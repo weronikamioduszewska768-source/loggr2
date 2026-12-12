@@ -1,5 +1,5 @@
 import streamlit as st
-from magazyn import generuj_towary, przyjecie, wydanie, wyszukaj_towary
+from drogeria import generuj_towary, przyjecie, wydanie, wyszukaj_towary
 
 st.set_page_config(page_title="Magazyn Drogerii", page_icon="🧴")
 st.title("Magazyn Drogerii – Ewidencja Stanów")
