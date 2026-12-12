@@ -66,6 +66,23 @@ def pobierz_cene(df: pd.DataFrame, nazwa: str, cena_nowa: float | None = None) -
     return round(float(cena_nowa), 2)
 
 
+def oblicz_reszte(wartosc: float, platnosc: str, kwota_klienta: float) -> tuple[float, float]:
+    """Oblicza wpłaconą kwotę i resztę do wydania przy płatności gotówką."""
+    wartosc_zaokr = round(float(wartosc), 2)
+    if platnosc != "Gotówka":
+        return wartosc_zaokr, 0.0
+
+    wplata = round(float(kwota_klienta), 2)
+    if wplata < wartosc_zaokr:
+        brakuje = round(wartosc_zaokr - wplata, 2)
+        raise ValueError(
+            f"Za mała kwota od klienta ({wplata:.2f} zł). "
+            f"Do zapłaty: {wartosc_zaokr:.2f} zł (brakuje {brakuje:.2f} zł)."
+        )
+    reszta = round(wplata - wartosc_zaokr, 2)
+    return wplata, reszta
+
+
 def przyjecie(
     df: pd.DataFrame, nazwa: str, n: int, cena: float | None = None
 ) -> pd.DataFrame:
@@ -131,9 +148,11 @@ def dopisz_dokument(
     ilosc: int,
     cena_jedn: float,
     platnosc: str,
+    wplacono: float,
+    reszta: float,
     status: str,
 ) -> pd.DataFrame:
-    """Dopisuje dokument lub płatność wraz z ceną i wartością do historii w pamięci."""
+    """Dopisuje dokument lub płatność wraz z wartością i resztą do historii w pamięci."""
     cena_zaokraglona = round(float(cena_jedn), 2)
     wartosc = round(int(ilosc) * cena_zaokraglona, 2)
     wiersz = pd.DataFrame(
@@ -145,6 +164,8 @@ def dopisz_dokument(
             "cena_jedn": [cena_zaokraglona],
             "wartosc": [wartosc],
             "platnosc": [platnosc],
+            "wplacono": [round(float(wplacono), 2)],
+            "reszta": [round(float(reszta), 2)],
             "status": [status],
         }
     )
@@ -157,9 +178,10 @@ def zaplac(
     towar: str,
     ilosc: int,
     platnosc: str,
+    kwota_klienta: float,
     cena_awaryjna: float | None = None,
-) -> pd.DataFrame:
-    """Rejestruje płatność (Karta / Gotówka) z ceną i oznacza faktury jako Opłacone."""
+) -> tuple[pd.DataFrame, float, float]:
+    """Rejestruje płatność (Karta / Gotówka), wylicza resztę i oznacza faktury jako Opłacone."""
     nazwa_czysta = towar.strip()
     if not nazwa_czysta:
         raise ValueError("Nazwa towaru nie może być pusta.")
@@ -177,7 +199,6 @@ def zaplac(
         )
         if maska_faktury.any():
             cena_jedn = float(nowy_dok.loc[maska_faktury, "cena_jedn"].iloc[0])
-            nowy_dok.loc[maska_faktury, "status"] = "Opłacona"
 
     if cena_jedn is None:
         maska_mag = towary_df["nazwa"].str.lower() == nazwa_czysta.lower()
@@ -191,7 +212,19 @@ def zaplac(
                 "Nie znaleziono ceny towaru. Podaj cenę jednostkową w formularzu."
             )
 
-    return dopisz_dokument(
+    wartosc = round(int(ilosc) * cena_jedn, 2)
+    wplacono, reszta = oblicz_reszte(wartosc, platnosc, kwota_klienta)
+
+    if not nowy_dok.empty:
+        maska_faktury = (
+            (nowy_dok["dokument"] == "Faktura")
+            & (nowy_dok["towar"].str.lower() == nazwa_czysta.lower())
+            & (nowy_dok["status"] != "Opłacona")
+        )
+        if maska_faktury.any():
+            nowy_dok.loc[maska_faktury, "status"] = "Opłacona"
+
+    zaktualizowany = dopisz_dokument(
         nowy_dok,
         dokument="Potwierdzenie zapłaty",
         operacja="Zapłać",
@@ -199,8 +232,11 @@ def zaplac(
         ilosc=int(ilosc),
         cena_jedn=cena_jedn,
         platnosc=platnosc,
+        wplacono=wplacono,
+        reszta=reszta,
         status="Opłacona",
     )
+    return zaktualizowany, wartosc, reszta
 
 
 def wyszukaj_towary(df: pd.DataFrame, fraza: str) -> pd.DataFrame:
@@ -231,9 +267,14 @@ if "dokumenty" not in st.session_state:
             "cena_jedn",
             "wartosc",
             "platnosc",
+            "wplacono",
+            "reszta",
             "status",
         ]
     )
+
+if "ostatnia_reszta" not in st.session_state:
+    st.session_state["ostatnia_reszta"] = None
 
 # Podsumowanie wartości magazynu i płatności
 wartosc_magazynu = float(
@@ -256,6 +297,9 @@ k1.metric("Wartość magazynu", f"{wartosc_magazynu:.2f} zł")
 k2.metric("Płatności kartą", f"{suma_karta:.2f} zł")
 k3.metric("Płatności gotówką", f"{suma_gotowka:.2f} zł")
 
+if st.session_state["ostatnia_reszta"] is not None:
+    st.metric("Reszta do wydania (ostatnia gotówka)", f"{st.session_state['ostatnia_reszta']:.2f} zł")
+
 st.subheader("Rejestracja operacji")
 operacja = st.radio(
     "Operacja",
@@ -276,6 +320,17 @@ else:
 with st.form("formularz_magazyn", clear_on_submit=True):
     towar = st.text_input("Towar", placeholder="np. Szampon nawilżający 400 ml")
     ilosc = st.number_input("Ilość", min_value=1, step=1, value=1)
+
+    kwota_klienta = 50.0
+    if platnosc == "Gotówka":
+        kwota_klienta = st.number_input(
+            "Kwota przekazana przez klienta (zł – np. 50.00)",
+            min_value=0.0,
+            step=1.0,
+            value=50.0,
+            format="%.2f",
+        )
+
     cena_jedn_input = st.number_input(
         "Cena jednostkowa (zł – dla nowego towaru lub nadpisania przyjęcia)",
         min_value=0.0,
@@ -302,14 +357,22 @@ if zatwierdz:
                 ilosc=int(ilosc),
                 cena_jedn=cena_zapis,
                 platnosc=platnosc,
+                wplacono=0.0,
+                reszta=0.0,
                 status="Przyjęto (WZ)",
             )
+            st.session_state["ostatnia_reszta"] = None
             st.success(
                 f"Przyjęto ({dokument}): {towar.strip()} (+{int(ilosc)} szt., "
                 f"{cena_zapis:.2f} zł/szt.)"
             )
+
         elif operacja == "Wydanie":
             cena_zapis = pobierz_cene(st.session_state["towary"], towar, cena_podana)
+            wartosc_transakcji = round(int(ilosc) * cena_zapis, 2)
+            wplacono, reszta = oblicz_reszte(
+                wartosc_transakcji, platnosc, float(kwota_klienta)
+            )
             st.session_state["towary"] = wydanie(
                 st.session_state["towary"], towar, int(ilosc)
             )
@@ -321,24 +384,47 @@ if zatwierdz:
                 ilosc=int(ilosc),
                 cena_jedn=cena_zapis,
                 platnosc=platnosc,
+                wplacono=wplacono,
+                reszta=reszta,
                 status="Wydano",
             )
-            st.success(
-                f"Wydano ({dokument}, {platnosc}): {towar.strip()} "
-                f"(-{int(ilosc)} szt., {cena_zapis:.2f} zł/szt.)"
-            )
+            if platnosc == "Gotówka":
+                st.session_state["ostatnia_reszta"] = reszta
+                st.success(
+                    f"Wydano ({dokument}, Gotówka): {towar.strip()} (-{int(ilosc)} szt.) | "
+                    f"Do zapłaty: {wartosc_transakcji:.2f} zł | Wpłacono: {wplacono:.2f} zł | "
+                    f"RESZTA DO WYDANIA: {reszta:.2f} zł"
+                )
+            else:
+                st.session_state["ostatnia_reszta"] = None
+                st.success(
+                    f"Wydano ({dokument}, Karta): {towar.strip()} "
+                    f"(-{int(ilosc)} szt., do zapłaty: {wartosc_transakcji:.2f} zł)"
+                )
+
         else:
-            st.session_state["dokumenty"] = zaplac(
+            nowy_dok, wartosc_transakcji, reszta = zaplac(
                 st.session_state["dokumenty"],
                 towary_df=st.session_state["towary"],
                 towar=towar,
                 ilosc=int(ilosc),
                 platnosc=platnosc,
+                kwota_klienta=float(kwota_klienta),
                 cena_awaryjna=cena_podana,
             )
-            st.success(
-                f"Opłacono ({platnosc}): {towar.strip()} ({int(ilosc)} szt.)"
-            )
+            st.session_state["dokumenty"] = nowy_dok
+            if platnosc == "Gotówka":
+                st.session_state["ostatnia_reszta"] = reszta
+                st.success(
+                    f"Opłacono (Gotówka): {towar.strip()} ({int(ilosc)} szt.) | "
+                    f"Do zapłaty: {wartosc_transakcji:.2f} zł | Wpłacono: {float(kwota_klienta):.2f} zł | "
+                    f"RESZTA DO WYDANIA: {reszta:.2f} zł"
+                )
+            else:
+                st.session_state["ostatnia_reszta"] = None
+                st.success(
+                    f"Opłacono (Karta): {towar.strip()} ({int(ilosc)} szt., {wartosc_transakcji:.2f} zł)"
+                )
     except ValueError as err:
         st.error(str(err))
 
